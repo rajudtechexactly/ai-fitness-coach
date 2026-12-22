@@ -1,0 +1,28 @@
+# Never ship dependencies or build output - images build these themselves.
+node_modules
+**/node_modules
+dist
+**/dist
+build
+**/build
+
+# Secrets must come from the orchestrator, never be baked into an image.
+.env
+.env.*
+!.env.example
+
+# Local tooling and noise
+.git
+.gitignore
+.vscode
+.idea
+*.log
+coverage
+**/coverage
+.claude
+
+# Docs and dev-only files
+README.md
+prompt.md
+*.md
+!prisma/**/*.md

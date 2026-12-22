@@ -1,0 +1,552 @@
+// AI Fitness Coach — Database Schema
+// Milestone 3: Core loop (M5–M12). AI/vector tables arrive in their own milestones.
+//
+// Design principles:
+//   1. Macros/cost are TRACEABLE — a Meal's totals are the sum of MealItems, each
+//      referencing a trusted NutritionItem. The AI composes; it never invents numbers.
+//   2. Assessments are HISTORICAL — recomputed over time, old rows retained for charts.
+//   3. Deterministic stats are stored as columns; only AI narrative text is model-authored.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+// ─────────────────────────────────────────────────────────────
+// ENUMS  (single source of truth; mirrored in packages/shared)
+// ─────────────────────────────────────────────────────────────
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+}
+
+enum Goal {
+  FAT_LOSS
+  MUSCLE_GAIN
+  RECOMPOSITION
+  MAINTENANCE
+}
+
+enum GymExperience {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+}
+
+enum FoodPreference {
+  VEG
+  NONVEG
+  EGGETARIAN
+  VEGAN
+}
+
+/// Derived from workout frequency + office/sedentary lifestyle; feeds TDEE.
+enum ActivityLevel {
+  SEDENTARY
+  LIGHT
+  MODERATE
+  ACTIVE
+  VERY_ACTIVE
+}
+
+enum DayOfWeek {
+  MONDAY
+  TUESDAY
+  WEDNESDAY
+  THURSDAY
+  FRIDAY
+  SATURDAY
+  SUNDAY
+}
+
+enum WorkoutType {
+  PUSH
+  PULL
+  LEGS
+  UPPER
+  LOWER
+  FULL_BODY
+  CARDIO
+  REST
+}
+
+/// Where an exercise sits in a session. Static stretching belongs AFTER
+/// training only - done beforehand it slightly reduces strength output.
+enum ExercisePhase {
+  WARMUP
+  MAIN
+  COOLDOWN
+}
+
+enum MealType {
+  BREAKFAST
+  LUNCH
+  DINNER
+  SNACK
+}
+
+enum FoodCategory {
+  GRAIN
+  PROTEIN
+  DAIRY
+  LEGUME
+  VEGETABLE
+  FRUIT
+  FAT
+  OTHER
+}
+
+// ─────────────────────────────────────────────────────────────
+// AUTH & PROFILE
+// ─────────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  profile       Profile?
+  assessments   Assessment[]
+  workoutPlans  WorkoutPlan[]
+  dietPlans     DietPlan[]
+  checkins      DailyCheckin[]
+  progress      ProgressEntry[]
+  reviews       WeeklyReview[]
+  refreshTokens RefreshToken[]
+  conversations Conversation[]
+
+  @@map("users")
+}
+
+/// Rotating opaque refresh tokens. We store only the SHA-256 hash so a DB leak
+/// never exposes usable tokens. Each is single-use: on refresh the old row is
+/// deleted and a new one issued (rotation). Deleting a row = revocation/logout.
+model RefreshToken {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model Profile {
+  id                 String         @id @default(cuid())
+  userId             String         @unique
+  user               User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  age                Int
+  heightCm           Float
+  weightKg           Float          // onboarding baseline; ongoing weight tracked in check-ins
+  gender             Gender
+  goal               Goal
+  gymExperience      GymExperience
+  foodPreference     FoodPreference
+  budgetPerDayInr    Decimal        @db.Decimal(10, 2)
+  workoutDaysPerWeek Int
+  wakeUpTime         String         // "HH:mm", validated in shared Zod schema
+  sleepTime          String         // "HH:mm"
+  timezone           String         @default("Asia/Kolkata")
+
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  @@map("profiles")
+}
+
+// ─────────────────────────────────────────────────────────────
+// FITNESS ASSESSMENT  (deterministic; recomputed & retained)
+// ─────────────────────────────────────────────────────────────
+
+model Assessment {
+  id              String        @id @default(cuid())
+  userId          String
+  user            User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Inputs snapshot — makes each row reproducible.
+  weightKgAtCalc  Float
+  heightCmAtCalc  Float
+  ageAtCalc       Int
+  activityLevel   ActivityLevel
+
+  // Computed outputs (Mifflin-St Jeor + goal-adjusted targets).
+  bmi             Float
+  bmr             Float
+  tdee            Float
+  dailyCalories   Float
+  proteinTargetG  Float
+  fatTargetG      Float
+  carbTargetG     Float
+
+  createdAt       DateTime      @default(now())
+
+  @@index([userId, createdAt])
+  @@map("assessments")
+}
+
+// ─────────────────────────────────────────────────────────────
+// WORKOUT PLANNER
+// ─────────────────────────────────────────────────────────────
+
+model WorkoutPlan {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name      String
+  isActive  Boolean   @default(true)  // only one active plan at a time (enforced in service)
+  /// Set once the user edits the schedule or any session. The UI warns before
+  /// regenerating a customised plan, since regeneration discards those edits.
+  isCustomized Boolean @default(false)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  workouts  Workout[]
+
+  @@index([userId, isActive])
+  @@map("workout_plans")
+}
+
+model Workout {
+  id            String      @id @default(cuid())
+  planId        String
+  plan          WorkoutPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  dayOfWeek     DayOfWeek
+  type          WorkoutType
+  isRestDay     Boolean     @default(false)
+
+  exercises     Exercise[]
+
+  @@unique([planId, dayOfWeek])   // one session per weekday per plan
+  @@map("workouts")
+}
+
+model Exercise {
+  id                   String        @id @default(cuid())
+  workoutId            String
+  workout              Workout       @relation(fields: [workoutId], references: [id], onDelete: Cascade)
+
+  /// Warm-up (dynamic stretching), main work, or cool-down (static stretching).
+  phase                ExercisePhase @default(MAIN)
+  order                Int
+  name                 String
+  sets                 Int
+  reps                 String  // "8-12" or "AMRAP" — kept flexible as text
+  restSeconds          Int
+  notes                String?
+  progressiveOverload  String? // e.g. "add 2.5kg when you hit 12 reps on all sets"
+
+  @@index([workoutId, phase, order])
+  @@map("exercises")
+}
+
+// ─────────────────────────────────────────────────────────────
+// DIET PLANNER  (trusted staples → composed meals)
+// ─────────────────────────────────────────────────────────────
+
+/// Reference/seed table. NOT user-owned. macros & cost are per 100g.
+model NutritionItem {
+  id                  String        @id @default(cuid())
+  name                String        @unique
+  category            FoodCategory
+  isVegetarian        Boolean
+
+  caloriesPer100g     Float
+  proteinPer100g      Float
+  carbsPer100g        Float
+  fatPer100g          Float
+  costPer100gInr      Decimal       @db.Decimal(10, 2)
+
+  mealItems           MealItem[]
+
+  @@map("nutrition_items")
+}
+
+model DietPlan {
+  id                    String   @id @default(cuid())
+  userId                String
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name                  String
+  isActive              Boolean  @default(true)
+
+  // Target snapshot from the assessment this plan was built for.
+  targetCalories        Float
+  targetProteinG        Float
+  targetCarbsG          Float
+  targetFatG            Float
+
+  // Denormalized cache = sum of meals (fast reads / charts).
+  estimatedDailyCostInr Decimal  @db.Decimal(10, 2)
+
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  meals                 Meal[]
+
+  @@index([userId, isActive])
+  @@map("diet_plans")
+}
+
+model Meal {
+  id               String     @id @default(cuid())
+  dietPlanId       String
+  dietPlan         DietPlan   @relation(fields: [dietPlanId], references: [id], onDelete: Cascade)
+
+  type             MealType
+  name             String     // e.g. "Masoor Dal + Rice + Egg Bhurji"
+  order            Int
+
+  // Denormalized cache = sum over MealItems (derived from NutritionItem).
+  totalCalories    Float
+  totalProteinG    Float
+  totalCarbsG      Float
+  totalFatG        Float
+  estimatedCostInr Decimal    @db.Decimal(10, 2)
+
+  items            MealItem[]
+
+  @@index([dietPlanId, order])
+  @@map("meals")
+}
+
+/// The traceability link: a quantity of a trusted staple.
+model MealItem {
+  id              String        @id @default(cuid())
+  mealId          String
+  meal            Meal          @relation(fields: [mealId], references: [id], onDelete: Cascade)
+  nutritionItemId String
+  nutritionItem   NutritionItem @relation(fields: [nutritionItemId], references: [id], onDelete: Restrict)
+
+  quantityGrams   Float
+
+  @@index([mealId])
+  @@map("meal_items")
+}
+
+// ─────────────────────────────────────────────────────────────
+// DAILY CHECK-IN
+// ─────────────────────────────────────────────────────────────
+
+model DailyCheckin {
+  id               String   @id @default(cuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  date             DateTime @db.Date
+  workoutCompleted Boolean
+  weightKg         Float?
+  waterLiters      Float?
+  proteinG         Float?
+  calories         Float?
+  sleepHours       Float?
+  energyLevel      Int?     // 1–5 scale, validated in shared schema
+  note             String?
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  // The unique constraint already creates a (userId, date) index, which serves
+  // every range query we run - a second identical @@index would only add write
+  // cost on the app's most frequent write path.
+  @@unique([userId, date])  // one check-in per user per day
+  @@map("daily_checkins")
+}
+
+// ─────────────────────────────────────────────────────────────
+// PROGRESS TRACKING  (weekly body measurements + photos)
+// ─────────────────────────────────────────────────────────────
+
+model ProgressEntry {
+  id        String          @id @default(cuid())
+  userId    String
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  date      DateTime        @db.Date
+  weightKg  Float?
+  waistCm   Float?
+  chestCm   Float?
+  armsCm    Float?
+
+  createdAt DateTime        @default(now())
+
+  photos    ProgressPhoto[]
+
+  // Unique constraint already indexes (userId, date); see DailyCheckin.
+  @@unique([userId, date])
+  @@map("progress_entries")
+}
+
+model ProgressPhoto {
+  id        String        @id @default(cuid())
+  entryId   String
+  entry     ProgressEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  url       String        // storage URL/key; upload strategy decided in the progress milestone
+  angle     String        // "front" | "side" | "back"
+
+  @@index([entryId])
+  @@map("progress_photos")
+}
+
+// ─────────────────────────────────────────────────────────────
+// WEEKLY REVIEW  (deterministic stats + AI narrative)
+// ─────────────────────────────────────────────────────────────
+
+model WeeklyReview {
+  id                   String   @id @default(cuid())
+  userId               String
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  weekStartDate        DateTime @db.Date
+  weekEndDate          DateTime @db.Date
+
+  // Computed from check-ins/progress — NOT from the LLM.
+  weightChangeKg       Float?
+  workoutConsistencyPct Float?
+  avgProteinG          Float?
+  avgSleepHours        Float?
+
+  // AI-authored.
+  reportText           String
+  recommendations      Json     // structured list of actionable tips
+
+  /// Which layer wrote the narrative: 'AI' or 'RULES'. The AI path falls back to
+  /// rules when its draft states numbers the analyzer did not produce, so this
+  /// records what the user actually received.
+  generatedBy          String   @default("RULES")
+  /// Prompt template version behind an AI narrative (null when rule-based), so a
+  /// regression can be traced to the exact prompt that caused it.
+  promptVersion        Int?
+
+  createdAt            DateTime @default(now())
+
+  // Unique constraint already indexes (userId, weekStartDate).
+  @@unique([userId, weekStartDate])
+  @@map("weekly_reviews")
+}
+
+// ─────────────────────────────────────────────────────────────
+// CONVERSATION MEMORY  (Milestone 16)
+// ─────────────────────────────────────────────────────────────
+
+enum MessageRole {
+  USER
+  ASSISTANT
+}
+
+/// A coach chat thread. History lives here rather than being sent by the client:
+/// a client-supplied transcript could forge assistant turns to steer the model.
+///
+/// Memory strategy: the most recent turns are replayed verbatim within a token
+/// budget; everything at or before `summarizedUpTo` is compressed into
+/// `summary`, which rides along in the system prompt. So context stays bounded
+/// however long the conversation runs.
+model Conversation {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// Short label for the thread list, derived from the opening message.
+  title String?
+
+  /// Rolling summary of everything at or before summarizedUpTo. AI-authored.
+  summary        String?
+  summarizedUpTo DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages CoachMessage[]
+
+  @@index([userId, updatedAt])
+  @@map("conversations")
+}
+
+/// One turn. Only user and assistant TEXT is stored - tool results are
+/// deliberately not persisted: they are re-fetchable, large, and replaying a
+/// stale one would make the coach state numbers that are no longer true.
+model CoachMessage {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  role    MessageRole
+  content String
+
+  /// Approximate token cost, computed on write so windowing never re-scans text.
+  tokenEstimate Int
+
+  createdAt DateTime @default(now())
+
+  @@index([conversationId, createdAt])
+  @@map("coach_messages")
+}
+
+// ─────────────────────────────────────────────────────────────
+// KNOWLEDGE BASE / RAG  (Milestone 17)
+// ─────────────────────────────────────────────────────────────
+
+/// Where a chunk of knowledge came from. Used to filter retrieval and to cite
+/// sources back to the user.
+enum KnowledgeCategory {
+  TRAINING
+  NUTRITION
+  RECOVERY
+  SUPPLEMENTATION
+  INJURY_PREVENTION
+  MYTH_BUSTING
+}
+
+/// A retrievable chunk of TRUSTED fitness/nutrition knowledge.
+///
+/// SCOPE BOUNDARY - this table holds general, curated knowledge ONLY. User
+/// progress, check-ins, plans and conversation history are deliberately NEVER
+/// embedded here: that data is authoritative in its own tables and is read
+/// exactly and freshly by the coach tools (M15). Embedding it would mean
+/// answering questions about a user's own numbers from a fuzzy nearest-neighbour
+/// match over a stale snapshot - the exact opposite of this project's rule that
+/// code owns the numbers.
+///
+/// The `embedding` column is Unsupported(): Prisma manages the schema but cannot
+/// read, write, or query it. All vector I/O lives in knowledge.repository.ts
+/// behind $queryRaw so raw SQL never leaks into services.
+model KnowledgeChunk {
+  id       String            @id @default(cuid())
+  category KnowledgeCategory
+
+  /// Short human-readable heading, used when citing the source.
+  title   String
+  /// The chunk text that gets embedded and injected into prompts.
+  content String
+
+  /// Provenance so a claim can always be traced back.
+  source String
+
+  /// Dimension is fixed by the column type. Embeddings from different models are
+  /// NOT comparable, so the producing model is recorded and ingestion refuses to
+  /// mix them - otherwise similarity silently becomes meaningless.
+  embeddingModel String
+  embedding      Unsupported("vector(768)")?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([category])
+  @@map("knowledge_chunks")
+}

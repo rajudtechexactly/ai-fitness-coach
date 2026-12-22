@@ -1,0 +1,110 @@
+# Full stack: Postgres (with pgvector), API, and web.
+#
+# Secrets come from a local .env file and are NEVER baked into an image.
+# Run:  docker compose up --build
+#
+# Migrations are applied by the one-shot `migrate` service rather than on API
+# boot: multiple API replicas starting together would race to migrate the same
+# database, and a failed migration should fail the deploy rather than send the
+# API into a crash loop.
+
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      POSTGRES_DB: ${DB_DATABASE:-ai_fitness}
+    volumes:
+      # pg18 images expect the mount at /var/lib/postgresql, NOT /data.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${DB_USERNAME:-postgres} -d ${DB_DATABASE:-ai_fitness}']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    # Not published by default: nothing outside the compose network needs it.
+    # Uncomment to inspect with a local client.
+    # ports:
+    #   - '5433:5432'
+
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      # The `build` stage still has the Prisma CLI. The runtime image omits it
+      # deliberately (see the Dockerfile) to keep the API image lean.
+      target: build
+    restart: 'no'
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${DB_USERNAME:-postgres}:${DB_PASSWORD}@db:5432/${DB_DATABASE:-ai_fitness}?schema=public
+    # `migrate deploy` only applies committed migrations - it never generates or
+    # resets, so it is safe to run unattended against a production database.
+    #
+    # Seeding runs here too. The nutrition staples are REFERENCE DATA, not demo
+    # data: the diet planner cannot compose a single meal without them, so a
+    # freshly deployed stack is broken until they exist. The seed is idempotent
+    # (upsert by name), so re-running it on every deploy is safe.
+    #
+    # NOT done here: ingesting the RAG knowledge corpus. That needs embedding
+    # API calls, so it stays an explicit operator step (see README) rather than
+    # something every deploy silently pays for.
+    command:
+      - sh
+      - -c
+      - 'npx prisma migrate deploy && npx tsx prisma/seed.ts'
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      API_PORT: '4000'
+      DATABASE_URL: postgresql://${DB_USERNAME:-postgres}:${DB_PASSWORD}@db:5432/${DB_DATABASE:-ai_fitness}?schema=public
+      # Required in production - the app refuses to boot on the dev defaults.
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set a long random secret}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set a long random secret}
+      CORS_ORIGIN: ${CORS_ORIGIN:?set your public web origin}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.0-flash}
+      LLM_TIMEOUT_MS: ${LLM_TIMEOUT_MS:-30000}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-004}
+    expose:
+      - '4000'
+    # Give in-flight requests time to drain; matches SHUTDOWN_TIMEOUT_MS.
+    stop_grace_period: 20s
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        # Same-origin: nginx proxies /api to the api service, so the browser
+        # never makes a cross-origin request and cookies just work.
+        VITE_API_BASE_URL: /api/v1
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - '${WEB_PORT:-8080}:80'
+
+volumes:
+  pgdata:
